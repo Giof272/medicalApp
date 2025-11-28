@@ -1,0 +1,137 @@
+networks:
+  internal-network:
+    driver: bridge
+
+volumes:
+  scheduling_db_data:
+    driver: local
+  auth_db_data:
+    driver: local
+
+services:
+  # Bases de Datos
+  
+  auth_db:
+    image: postgres:15-alpine
+    container_name: medical_auth_db
+    environment:
+      POSTGRES_DB: auth_db
+      POSTGRES_USER: auth_user
+      POSTGRES_PASSWORD: auth_secure_password_123
+    volumes:
+      - auth_db_data:/var/lib/postgresql/data
+      - ./database/init/01-init-auth-db.sql:/docker-entrypoint-initdb.d/01-init.sql
+    networks:
+      - internal-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth_user -d auth_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  scheduling_db:
+    image: postgres:15-alpine
+    container_name: medical_scheduling_db
+    environment:
+      POSTGRES_DB: scheduling_db
+      POSTGRES_USER: scheduling_user
+      POSTGRES_PASSWORD: scheduling_secure_password_456
+    volumes:
+      - scheduling_db_data:/var/lib/postgresql/data
+      - ./database/init/02-init-scheduling-db.sql:/docker-entrypoint-initdb.d/02-init.sql
+    networks:
+      - internal-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scheduling_user -d scheduling_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Microservicios
+
+  auth_service:
+    build:
+      context: ./services/auth
+      dockerfile: Dockerfile
+    container_name: medical_auth_service
+    environment:
+      DATABASE_URL: postgresql://auth_user:auth_secure_password_123@auth_db:5432/auth_db
+      SECRET_KEY: "medical-app-super-secret-key-change-in-production-use-openssl-rand-hex-32"
+      ACCESS_TOKEN_EXPIRE_MINUTES: 60
+    depends_on:
+      auth_db:
+        condition: service_healthy
+    networks:
+      - internal-network
+    restart: unless-stopped
+
+  scheduling_service:
+    build:
+      context: ./services/scheduling
+      dockerfile: Dockerfile
+    container_name: medical_scheduling_service
+    environment:
+      NODE_ENV: development
+      PORT: 4002
+      NOTIFICATION_SERVICE_URL: http://notifications_service:4003
+      DATABASE_URL: postgresql://scheduling_user:scheduling_secure_password_456@scheduling_db:5432/scheduling_db
+    depends_on:
+      scheduling_db:
+        condition: service_healthy   # ← CORREGIDO AQUÍ
+    networks:
+      - internal-network
+    restart: unless-stopped
+
+  notifications_service:
+    build:
+      context: ./services/notifications
+      dockerfile: Dockerfile
+    container_name: medical_notifications_service
+    environment:
+      NODE_ENV: development
+      PORT: 4003
+    networks:
+      - internal-network
+
+  # API GATEWAY
+
+  gateway:
+    build:
+      context: ./services/gateway
+      dockerfile: Dockerfile
+    container_name: medical_api_gateway
+    environment:
+      NODE_ENV: development
+      PORT: 8080
+      AUTH_SERVICE_URL: http://auth_service:4001
+      SCHEDULING_SERVICE_URL: http://scheduling_service:4002
+      NOTIFICATION_SERVICE_URL: http://notifications_service:4003
+      CORS_ORIGIN: http://localhost:3000
+    ports:
+      - "8080:8080"
+    depends_on:
+      - auth_service
+      - scheduling_service
+      - notifications_service
+    networks:
+      - internal-network
+    restart: unless-stopped
+
+  # Frontend
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: medical_frontend
+    environment:
+      VITE_API_URL: "http://localhost:8080"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - gateway
+    networks:
+      - internal-network
+    restart: unless-stopped
